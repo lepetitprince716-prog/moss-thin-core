@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+has_deps() {
+  "$1" -c "import torch, safetensors" >/dev/null 2>&1
+}
+
+PY="${MOSS_THIN_CORE_PYTHON:-}"
+if [ -z "$PY" ]; then
+  for cand in .venv/bin/python3 .venv/bin/python python3.13 python3.12 python3.11 python3; do
+    if [ -x "$cand" ] || command -v "$cand" >/dev/null 2>&1; then
+      if has_deps "$cand"; then
+        PY="$cand"
+        break
+      fi
+    fi
+  done
+fi
+
+if [ -z "$PY" ]; then
+  echo "check: requires Python 3.11+ with torch and safetensors (set MOSS_THIN_CORE_PYTHON or run ./ci/setup)" >&2
+  exit 1
+fi
+
+exec "$PY" -B -m unittest discover -s tests

@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moss-thin-core"
+version = "0.2.0"
+description = "Lightweight PyTorch LoRA and full-rank LoKr trainer for MOSS-Image-Base with 16 GB consumer GPU block swapping, selective O+LSE checkpointing, and Blackwell GB10 fused CUDA/Triton kernels"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.8",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+cache = [
+    "pillow>=10.0",
+    "transformers>=4.50",
+    "diffusers>=0.32",
+]
+gb10 = [
+    "triton>=3.2",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+moss-train = "moss_core.train:main"
+moss-foundry = "moss_foundry.train:main"
+moss-gb10-build = "moss_core.gb10.build:main"
+
+[tool.setuptools.packages.find]
+include = ["moss_core*", "moss_foundry*"]
+
+[tool.setuptools.package-data]
+"moss_core.gb10" = ["*.cu", "*.json"]
