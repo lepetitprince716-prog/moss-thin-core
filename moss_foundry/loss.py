@@ -19,9 +19,14 @@ def compute_g_sigma(sigma: float, high_noise_floor: float = 0.30, ramp_lo: float
     return float(high_noise_floor + (1.0 - high_noise_floor) * cos_w)
 
 
+def _style_sigma(u: float, s: float) -> float:
+    u = min(max(u, 1e-4), 1.0 - 1e-4)
+    sigma = (s * u) / (1.0 + (s - 1.0) * u)
+    return max(1, math.ceil(sigma * 1000)) / 1000.0
+
+
 def sample_style_sigma(gen: torch.Generator, mode: str = "style_detail") -> float:
     u = torch.rand((), generator=gen).item()
-    u = min(max(u, 1e-4), 1.0 - 1e-4)
     if mode == "shift5":
         s = 5.0
     elif mode == "style_detail":
@@ -31,8 +36,33 @@ def sample_style_sigma(gen: torch.Generator, mode: str = "style_detail") -> floa
         s = 2.0
     else:
         raise ValueError(f"Unknown sigma_mode: {mode}")
-    sigma = (s * u) / (1.0 + (s - 1.0) * u)
-    return max(1, math.ceil(sigma * 1000)) / 1000.0
+    return _style_sigma(u, s)
+
+
+class StratifiedShift5Sampler:
+    """Visit each uniform decile once per shuffled cycle, before the shift."""
+
+    def __init__(self, seed: int):
+        self.generator = torch.Generator(device="cpu").manual_seed(seed + 303)
+        self.permutation = []
+        self.slot = 0
+
+    def sample(self) -> float:
+        if self.slot == len(self.permutation):
+            self.permutation = torch.randperm(10, generator=self.generator, device="cpu").tolist()
+            self.slot = 0
+        jitter = torch.rand((), generator=self.generator, device="cpu").item()
+        u = (self.permutation[self.slot] + jitter) / 10.0
+        self.slot += 1
+        return _style_sigma(u, 5.0)
+
+    def state_dict(self):
+        return dict(rng=self.generator.get_state(), permutation=self.permutation.copy(), slot=self.slot)
+
+    def load_state_dict(self, state):
+        self.generator.set_state(state["rng"])
+        self.permutation = state["permutation"].copy()
+        self.slot = state["slot"]
 
 
 def latent_edge_loss(x0_pred: torch.Tensor, x0_gt: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:

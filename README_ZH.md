@@ -46,7 +46,7 @@
 pip install -e .
 pip install -e ".[cache]"   # 可选：离线 Qwen3.5-9B + FLUX.2 VAE 缓存
 pip install -e ".[gb10]"    # 可选：Blackwell GB10 融合内核（需安装 CUDA nvcc）
-./check                     # 运行 CPU 单元测试
+./check                     # 运行 CPU 单元测试（图片测试需 Pillow）
 ```
 
 ---
@@ -62,6 +62,47 @@ python3 -m moss_core.cache \
   --model_dir "$MODEL" --src "$IMAGES" --cache "$CACHE" \
   --resolutions 768,1024 --latent_dtype fp32
 ```
+
+### 统一训练与断点恢复
+
+安装上面的缓存扩展。多视图训练时，短标注放在 `$VIEWS/core/<stem>.txt`，锚点放在 `$VIEWS/anchor/<stem>.txt` 或 `anchor/_shared.txt`。单视图可省略视图参数。
+
+```sh
+moss-data lint "$IMAGES" --views_src "$VIEWS" --json
+moss-cache --model_dir "$MODEL" --src "$IMAGES" --cache "$CACHE" --views_src "$VIEWS"
+moss-run --preset style_lokr_r4 --dit "$MODEL/transformer" --cache "$CACHE" --out "$OUT" \
+  --views_dir "$CACHE" --view_schedule full70_core20_anchor10 --save_state_every 50 --resume auto
+moss-ckpt inspect "$OUT/moss_lokr_u0400.safetensors" --json
+moss-ckpt diff "$OUT/moss_lokr_u0200.safetensors" "$OUT/moss_lokr_u0400.safetensors"
+moss-ckpt spectrum "$OUT/moss_lokr_u0200.safetensors" "$OUT/moss_lokr_u0400.safetensors" --json
+moss-ckpt swa "$OUT/moss_lokr_u0200.safetensors" "$OUT/moss_lokr_u0400.safetensors" -o style.safetensors
+```
+
+- `moss-cache` 根据分词器、文本编码器和 VAE 的文件内容判断能否复用缓存，`--force` 强制重建。训练只读 `dataset_manifest.json` 中的有效分桶。SM 8 以上且显存至少 24 GiB 时，文本编码器默认常驻，否则逐层换入。分页模式下，Qwen 每层逐条处理标注，每个 token 窗口完成后即写盘。
+- 可用平铺的 `--config recipe.toml`（键名去掉长选项的 `--`），或选用 `style_lokr_r4`、`lora_r32_fast`、`low_vram_8gb`。硬件配置覆盖配方，显式命令行参数优先。`--hw auto` 自动选择 `resident`、`swap24`、`swap16`、`low12` 或 `low8`。最终配置见 `run_manifest.json`。
+- `--sigma_mode shift5` 默认用 `uniform` 采样。加上 `--sigma_sampling stratified10` 后，每十个微批次随机遍历均匀分布的十个等分区间，在各区间内采样后再做 shift5 变换。断点会保存周期内的采样位置。
+- `--attn_backend auto` 按硬件配置选择注意力后端。对比性能时可指定 `flash` 或 `cudnn`，内核不可用时直接报错；选 `sdpa` 则由 PyTorch 分派。`run_manifest.json` 的 `backend_provenance` 记录实际后端、权重布局及是否发生回退。
+- 重复原命令即可从 `state_latest.pt` 恢复。精确续训会比对模型、有序缓存、视图和回放清单的指纹，缺少指纹的快照无法验证。余弦衰减开始后，如要改变 `--steps`，请用 `--resume PATH --fork_schedule` 并指定不同的 `--out`。
+- `--sample_manifest_out order.json` 按更新步记录所有微批，另一次训练用 `--sample_manifest_in order.json` 回放。旧版 `state.pt` 仍用 `moss-train` 恢复。
+- `run_manifest.json` 为每个检查点记录配方哈希、累计跳过次数 `skipped` 和有效更新次数 `valid_updates`。`diff` 比较对应投影，以首个文件为相对 L2 的基准。SWA 要求配方和轨迹哈希一致，并记录各输入文件的哈希。它对因子求平均，LoKr 先对齐尺度和符号，不等价于对稠密更新矩阵求平均。
+- `spectrum` 直接从 LoRA 和 LoKr 因子计算有效 ΔW 的 Frobenius 范数，不构造稠密更新矩阵。投影族的能量占比以整个文件的范数平方为分母；各块和阶段的占比只统计带层号的投影，从第 0 块到最大块号按深度三等分。传入多个文件时，以首个文件为基准比较范数和投影族占比；省略 `--json` 即可查看表格。
+
+### 离线估算训练显存
+
+`moss-run --plan-vram SM:GIB:OS` 输出 JSON 后退出，不探测 CUDA，也不读取权重和缓存。依次填入目标显卡的算力版本（去掉小数点）、显存容量（GiB）和系统（`windows` 或 `linux`）。可以沿用训练时的预设、TOML 配方和命令行参数。
+
+```sh
+moss-run --plan-vram 89:8:windows --hw low8 --base_quant fp8
+moss-run --plan-vram 120:12:windows --hw low12 --base_quant mxfp8
+moss-run --plan-vram 89:24:linux --preset lora_r32_fast
+moss-run --plan-vram 121:128:linux --gb10_fast fast5_lean --base_quant fp8
+```
+
+省略目标时，命令按所选档位给出示例。默认用 Windows SM 120，`auto` 按 16 GiB 算，`resident` 则用 Linux SM 121 128 GiB。离线估算假定目标环境具备所需内核。训练时会检查实际设备，预计超出预算时，在加载权重前给出警告。
+
+第一条命令预计分配 **4.62 GiB**，WDDM 本地占用约 **5.30 GiB**。`low8` 只让 42 个块中的两个驻留显卡。每次换入一个块，BF16 传输 216 MiB，FP8 和 MXFP8 都只传 108 MiB。MXFP8 的缩放因子常驻显卡。两个低显存档都启用选择性 O+LSE 重计算，样本缓存在主存。显式指定 `--hw low12` 或在 12 GiB 自动档启用量化时，驻留四个块。BF16 自动档保留三个块，兼容已有断点。
+
+估算依据是批量为 1 的 768²/1024² 训练。WDDM 额外计入约 0.68 GiB 开销，按每 16 GiB 可用 14.2 GiB 估算。Linux 按分配量计算，统一内存还要计入主存中的权重。序列长度、缓存大小、内核回退和其他进程都会影响实际余量。
 
 ### 2. 训练标准 LoRA（`moss_core.train`）
 
@@ -121,7 +162,8 @@ python3 -m moss_core.gb10.build --arch sm_121
 ## 适用边界与说明
 
 - `moss_core.gb10` 融合后端针对 `batch_size=1` 的冻结 BF16 MOSS-Image-Base（42 层、`dim=3072`、`ffn_dim=8192`、24 头）构建，并在 NVIDIA GB10（`sm_121`）上完成实测验证；其他显卡请使用通用的 `--compile` / `--selective_olse` 路径。
-- 训练期未提供 E4M3 FP8 底座投影量化：多步梯度校验表明粗糙 FP8 舍入会显著拉偏训练轨迹，而保持底座 BF16 与适配器 FP32 仅增加极小开销即可稳定复现完整轨迹。
+- 冻结投影默认用 BF16。实验选项 `--base_quant fp8` 要求 CUDA 支持 E4M3 缩放矩阵乘法，并设置 `--gb10_fast off` 或 `fast5_lean`。`--base_quant mxfp8` 要求 Blackwell、Triton 和 E8M0 缩放支持，且需设置 `--gb10_fast off`。量化舍入会改变训练轨迹。
+- GB10 的 `fast5_lean` 在 FP8 下默认重算前 18 个块的 FFN，BF16 下默认不重算。要进一步节省显存，可用 `--recompute_ffn_blocks 42` 重算全部 FFN。
 
 ## 开源协议
 

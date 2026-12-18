@@ -1,0 +1,7 @@
+adapter = "lora"
+rank = 32
+alpha = 32.0
+lr = 1e-4
+eps = 1e-6
+weight_decay = 0.01
+sigma_lineage = "core"

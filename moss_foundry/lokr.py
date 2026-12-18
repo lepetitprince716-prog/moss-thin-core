@@ -56,11 +56,13 @@ class LoKrLinear(nn.Module):
         factor: int = 8,
         w1_gain: float = 0.5,
         gate_buf: torch.Tensor | None = None,
+        fused_lokr: bool = False,
     ):
         super().__init__()
         self.base = base
         self.names = names
         self.factor = factor
+        self.fused_lokr = fused_lokr
         out_each = base.out_features // len(names)
         in_f = base.in_features
         self.p1, self.p2 = _factor_dim(out_each, factor)
@@ -93,6 +95,13 @@ class LoKrLinear(nn.Module):
         return out.reshape(*orig_shape, self.p1 * self.p2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused_lokr:
+            from moss_core.triton_lokr import linear
+
+            return linear(self, x)
+        return self._eager(x)
+
+    def _eager(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base(x)
         if len(self.names) == 1:
             delta = self._kron_apply(x, self.w1_list[0], self.w2_list[0])
@@ -110,28 +119,30 @@ def inject_lokr(
     w1_gain: float = 0.5,
     unlock_heads: bool = True,
     exclude_layer22: bool = False,
+    fused_lokr: bool = False,
 ) -> torch.Tensor:
     """Attach Full-Rank LoKr adapters to MOSS-Image-Base and return shared 0-D gate_buf."""
     model.requires_grad_(False)
     dev = next(model.parameters()).device
     gate_buf = torch.ones((), device=dev, dtype=torch.float32)
+    options = dict(factor=factor, w1_gain=w1_gain, gate_buf=gate_buf, fused_lokr=fused_lokr)
 
     for i, block in enumerate(model.layers):
         if exclude_layer22 and i == 22:
             continue
         for name, base in list(block.proj.items()):
             names = ("q", "k", "v") if name == "qkv" else (name,)
-            block.proj[name] = LoKrLinear(base, names, factor=factor, w1_gain=w1_gain, gate_buf=gate_buf)
+            block.proj[name] = LoKrLinear(base, names, **options)
 
     if unlock_heads:
         for attr in ("shared_block_modulation", "video_head_modulation", "final_linear_video", "video_embedder"):
             base = getattr(model, attr, None)
             if isinstance(base, nn.Linear):
-                setattr(model, attr, LoKrLinear(base, (attr,), factor=factor, w1_gain=w1_gain, gate_buf=gate_buf))
+                setattr(model, attr, LoKrLinear(base, (attr,), **options))
         te = getattr(model, "text_embedder", None)
         if te is not None:
             if isinstance(getattr(te, "proj", None), nn.Linear):
-                te.proj = LoKrLinear(te.proj, ("text_embedder.proj",), factor=factor, w1_gain=w1_gain, gate_buf=gate_buf)
+                te.proj = LoKrLinear(te.proj, ("text_embedder.proj",), **options)
             for bi, tblock in enumerate(getattr(te, "blocks", [])):
                 for attr, names in (
                     ("qkv", ("qkv",)),
@@ -142,7 +153,7 @@ def inject_lokr(
                 ):
                     base = getattr(tblock, attr, None)
                     if isinstance(base, nn.Linear):
-                        setattr(tblock, attr, LoKrLinear(base, names, factor=factor, w1_gain=w1_gain, gate_buf=gate_buf))
+                        setattr(tblock, attr, LoKrLinear(base, names, **options))
 
     return gate_buf
 
@@ -198,6 +209,16 @@ class LoKrFactorEMA:
         self.shadow: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self.ref_w1: dict[str, torch.Tensor] = {}
 
+    def state_dict(self):
+        return dict(half_life=self.half_life, updates=self.updates, shadow=self.shadow, ref_w1=self.ref_w1)
+
+    def load_state_dict(self, state):
+        self.__init__(state["half_life"])
+        self.updates = state["updates"]
+        self.initialized = self.updates > 0
+        self.shadow = state["shadow"]
+        self.ref_w1 = state["ref_w1"]
+
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         if not self.initialized:
@@ -224,14 +245,15 @@ class LoKrFactorEMA:
         self.updates += 1
 
     @torch.no_grad()
-    def export_safetensors(self, path: str | Path, dtype: torch.dtype = torch.bfloat16) -> int:
+    def export_safetensors(self, path: str | Path, dtype: torch.dtype = torch.bfloat16,
+                           metadata: dict[str, str] | None = None) -> int:
         if not self.initialized:
             raise RuntimeError("LoKrFactorEMA has not been initialized yet")
         state = {}
         for prefix, (w1, w2) in self.shadow.items():
             state[f"{prefix}.lokr_w1"] = w1.to("cpu", dtype, copy=True)
             state[f"{prefix}.lokr_w2"] = w2.to("cpu", dtype, copy=True)
-        save_file(state, str(path))
+        save_file(state, str(path), metadata=metadata)
         return len(self.shadow)
 
     @torch.no_grad()
@@ -252,6 +274,7 @@ def swa_lokr_checkpoints(
     out_path: str | Path,
     weights: list[float] | None = None,
     dtype: torch.dtype = torch.bfloat16,
+    metadata: dict[str, str] | None = None,
 ) -> dict[str, float]:
     """Offline gauge-aligned factor SWA across K LoKr checkpoints from the same trajectory."""
     if not ckpt_paths:
@@ -289,7 +312,9 @@ def swa_lokr_checkpoints(
         if ".layers." in prefix:
             norms.append(float(acc_w1.norm().item() * acc_w2.norm().item()))
 
-    save_file(out_state, str(out_path))
+    if metadata is not None:
+        metadata = dict(metadata, moss_eff_dw_blocks=str(sum(norms) / max(1, len(norms))))
+    save_file(out_state, str(out_path), metadata=metadata)
     return {
         "n_slices": float(len(prefixes)),
         "EFF_dW_blocks": sum(norms) / len(norms) if norms else 0.0,
@@ -297,14 +322,15 @@ def swa_lokr_checkpoints(
 
 
 @torch.no_grad()
-def export_lokr(model: nn.Module, path: str, dtype: torch.dtype = torch.bfloat16) -> int:
+def export_lokr(model: nn.Module, path: str, dtype: torch.dtype = torch.bfloat16,
+                    metadata: dict[str, str] | None = None) -> int:
     state = {}
     n_slices = 0
     for prefix, w1, w2, _ in iter_lokr_modules(model):
         state[f"{prefix}.lokr_w1"] = w1.detach().to("cpu", dtype, copy=True)
         state[f"{prefix}.lokr_w2"] = w2.detach().to("cpu", dtype, copy=True)
         n_slices += 1
-    save_file(state, str(path))
+    save_file(state, str(path), metadata=metadata)
     return n_slices
 
 

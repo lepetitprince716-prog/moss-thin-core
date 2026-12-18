@@ -20,7 +20,7 @@ if [ -z "$PY" ]; then
 fi
 
 if [ -z "$PY" ]; then
-  echo "check: requires Python 3.11+ with torch and safetensors (set MOSS_THIN_CORE_PYTHON or run ./ci/setup)" >&2
+  echo "check: requires Python 3.11+ with torch, safetensors and Pillow (set MOSS_THIN_CORE_PYTHON)" >&2
   exit 1
 fi
 

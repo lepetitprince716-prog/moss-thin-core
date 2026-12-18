@@ -1,5 +1,6 @@
 import copy
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch._functorch import config
@@ -16,6 +17,30 @@ def tiny_model():
 
 
 class OffloadPlan(unittest.TestCase):
+    def test_constructor_rolls_back_registrations_and_hooks(self):
+        for fail_at in ("slot", "hook"):
+            # Use only moving projections so no real CUDA allocation precedes the ring.
+            model = torch.nn.Module()
+            model.layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(5))
+            for block in model.layers:
+                block.proj = torch.nn.ModuleDict({"q": torch.nn.Linear(4, 4, bias=False).requires_grad_(False)})
+            with (self.subTest(fail_at=fail_at), patch("torch.cuda.Stream"),
+                  patch("torch.cuda.cudart") as cudart, patch("torch.empty") as allocate,
+                  patch.object(model.layers[1], "register_forward_hook", side_effect=MemoryError("hook"))):
+                runtime = cudart.return_value
+                runtime.cudaHostRegister.return_value = 0
+                if fail_at == "slot":
+                    allocate.side_effect = torch.OutOfMemoryError("slot")
+                else:
+                    allocate.side_effect = lambda size, **kwargs: torch.zeros(size, dtype=torch.uint8)
+                with self.assertRaisesRegex((torch.OutOfMemoryError, MemoryError), fail_at):
+                    HostMasters(model, "cuda", 3)
+                pins = [c.args[0] for c in runtime.cudaHostRegister.call_args_list]
+                self.assertEqual(len(pins), 1 if fail_at == "slot" else 5)
+                self.assertEqual([c.args[0] for c in runtime.cudaHostUnregister.call_args_list], pins)
+                for block in model.layers:
+                    self.assertFalse(block._forward_pre_hooks or block._forward_hooks)
+
     def test_residency_and_frozen_guard(self):
         model = tiny_model()
         with self.assertRaisesRegex(ValueError, "frozen"):

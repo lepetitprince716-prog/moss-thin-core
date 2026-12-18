@@ -118,7 +118,9 @@ class Block(AttentionBlock):
 
     def forward(self, x, rope, modulation):
         p = self.proj
-        dtype = p["qkv"].weight.dtype
+        # Reading FrozenFP8Linear.weight would unpack a whole QKV matrix just for its dtype.
+        base = getattr(p["qkv"], "base", p["qkv"])
+        dtype = torch.bfloat16 if hasattr(base, "codes") else base.weight.dtype
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unsqueeze(2).unbind(1)
         y = self.norm1(x) * (1 + scale_a) + shift_a
         x = x + p["o"](self.attend(p["qkv"](y.to(dtype)), rope)) * gate_a
@@ -184,20 +186,24 @@ def stream_fp32_(model):
     return model
 
 
-def load_transformer(path, config=MOSSConfig(), stream="fp32", attn_backend="fa2_stock"):
+def transformer_files(path):
+    """Resolve exactly the shards used by the weight loader."""
     path = Path(path)
     if (path / "transformer").is_dir():
         path = path / "transformer"
     index = next(path.glob("*.safetensors.index.json"), None) if path.is_dir() else None
     if index:
-        mapping = json.loads(index.read_text())["weight_map"]
-        files = [path / name for name in sorted(set(mapping.values()))]
-    else:
-        files = sorted(path.glob("*.safetensors")) if path.is_dir() else [path]
+        mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        return [path / name for name in sorted(set(mapping.values()))], mapping
+    return (sorted(path.glob("*.safetensors")) if path.is_dir() else [path]), None
+
+
+def load_transformer(path, config=MOSSConfig(), stream="fp32", attn_backend="fa2_stock"):
+    files, mapping = transformer_files(path)
     weights = {}
     for file in files:
         shard = load_file(file)
-        if index and shard.keys() != {k for k, v in mapping.items() if v == file.name}:
+        if mapping is not None and shard.keys() != {k for k, v in mapping.items() if v == file.name}:
             raise RuntimeError(f"Shard does not match index: {file.name}")
         for key, tensor in shard.items():
             key = key.removeprefix("diffusion_model.")

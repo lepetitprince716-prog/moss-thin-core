@@ -101,14 +101,13 @@ def axis_dw1(dy: torch.Tensor, w1: torch.Tensor, h: torch.Tensor, chunk_pairs: i
     return dh, dw1
 
 
-def make_fast4_forward(model, *, use_flash: bool = True, fuse_dw1: bool = True, fuse_dx: bool = True, chunk_pairs: int = 16):
+def make_fast4_forward(model, *, chunk_pairs: int = 16):
     """Build a fused fast4 LoKr forward/backward callable on top of moss_core.gb10."""
     from torch.nn.attention import SDPBackend, sdpa_kernel
 
     from . import ops
     from .fast import joined_forward
     from .ffn_tile import tables
-    from .kron import axis
     from .kron_joint import fused
 
     class _BranchFast4(torch.autograd.Function):
@@ -123,21 +122,14 @@ def make_fast4_forward(model, *, use_flash: bool = True, fuse_dw1: bool = True, 
         def backward(ctx, dy):
             x, w1, w2, h, wbase = ctx.saved_tensors
             m = x.size(1)
-            if fuse_dw1:
-                dh, dw1 = axis_dw1(dy, w1, h, chunk_pairs)
-            else:
-                dh, grad = axis(dy, w1)
-                dw1 = torch.bmm(grad, h.transpose(1, 2)).view(8, 8)
+            dh, dw1 = axis_dw1(dy, w1, h, chunk_pairs)
             dh_2d = dh.view(-1, w2.size(0))
             dw2 = dh_2d.T @ x.view(-1, w2.size(1))
             dx = None
             if ctx.needs_input_grad[0]:
-                if fuse_dx:
-                    dx = (dh_2d @ w2).view(m, -1)
-                    dx.addmm_(dy.contiguous().view(m, -1), wbase, beta=1.0, alpha=1.0)
-                    dx = dx.view_as(x)
-                else:
-                    dx = (dh_2d @ w2).view_as(x) + torch.matmul(dy, wbase)
+                dx = (dh_2d @ w2).view(m, -1)
+                dx.addmm_(dy.contiguous().view(m, -1), wbase, beta=1.0, alpha=1.0)
+                dx = dx.view_as(x)
             return dx, dw1, dw2, None
 
     class _KronUpFast4(torch.autograd.Function):
@@ -154,21 +146,14 @@ def make_fast4_forward(model, *, use_flash: bool = True, fuse_dw1: bool = True, 
             m = x.size(1)
             dy = torch.empty_like(pre)
             ops.call("situ", [pre, dactive.contiguous(), dy], m)
-            if fuse_dw1:
-                dh, dw1 = axis_dw1(dy, w1, h, chunk_pairs)
-            else:
-                dh, grad = axis(dy, w1)
-                dw1 = torch.bmm(grad, h.transpose(1, 2)).view(8, 8)
+            dh, dw1 = axis_dw1(dy, w1, h, chunk_pairs)
             dh_2d = dh.view(-1, w2.size(0))
             dw2 = dh_2d.T @ x.view(-1, w2.size(1))
             dx = None
             if ctx.needs_input_grad[0]:
-                if fuse_dx:
-                    dx = (dh_2d @ w2).view(m, -1)
-                    dx.addmm_(dy.view(m, -1), wbase, beta=1.0, alpha=1.0)
-                    dx = dx.view_as(x)
-                else:
-                    dx = (dh_2d @ w2).view_as(x) + torch.matmul(dy, wbase)
+                dx = (dh_2d @ w2).view(m, -1)
+                dx.addmm_(dy.view(m, -1), wbase, beta=1.0, alpha=1.0)
+                dx = dx.view_as(x)
             return dx, dw1, dw2, None, None
 
     class _PackedKronFast4(torch.autograd.Function):
@@ -193,28 +178,20 @@ def make_fast4_forward(model, *, use_flash: bool = True, fuse_dw1: bool = True, 
             need_dx = ctx.needs_input_grad[0]
             dx = None
             dx_8 = None
-            if need_dx and fuse_dx:
+            if need_dx:
                 dx = torch.mm(dy.contiguous().view(m, 9216), wbase)
                 dx_8 = dx.view(m * 8, 384)
             weights = [None] * 6
             for i in (2, 1, 0):
                 w1, w2 = data[2 * i : 2 * i + 2]
-                if fuse_dw1:
-                    dh_i, da = axis_dw1(gs[i], w1, data[6 + i], chunk_pairs)
-                else:
-                    dh_i, grad = axis(gs[i], w1)
-                    da = torch.bmm(grad, data[6 + i].transpose(1, 2)).view(8, 8)
+                dh_i, da = axis_dw1(gs[i], w1, data[6 + i], chunk_pairs)
                 dh_2d = dh_i.view(-1, 384)
                 db = dh_2d.T @ x_2d
                 weights[2 * i : 2 * i + 2] = da, db
                 if need_dx:
-                    if fuse_dx:
-                        dx_8.addmm_(dh_2d, w2, beta=1.0, alpha=1.0)
-                    else:
-                        part = (dh_2d @ w2).view_as(x)
-                        dx = part if dx is None else dx + part
+                    dx_8.addmm_(dh_2d, w2, beta=1.0, alpha=1.0)
             if need_dx:
-                dx = dx.view_as(x) if fuse_dx else dx + torch.matmul(dy, wbase)
+                dx = dx.view_as(x)
             return dx, None, *weights
 
     table = tables()
@@ -232,9 +209,7 @@ def make_fast4_forward(model, *, use_flash: bool = True, fuse_dw1: bool = True, 
         return proj(active, d)
 
     def forward(z, t, text):
-        if use_flash:
-            with sdpa_kernel([SDPBackend.FLASH_ATTENTION]):
-                return joined_forward(model, proj, ffn, True, z, t, text)
-        return joined_forward(model, proj, ffn, False, z, t, text)
+        with sdpa_kernel([SDPBackend.FLASH_ATTENTION]):
+            return joined_forward(model, proj, ffn, True, z, t, text)
 
     return forward

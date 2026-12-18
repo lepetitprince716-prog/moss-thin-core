@@ -72,7 +72,7 @@ def projections(model):
 
 
 @torch.no_grad()
-def export_lora(model, path, dtype=torch.bfloat16):
+def export_lora(model, path, dtype=torch.bfloat16, metadata: dict[str, str] | None = None):
     state = {}
     for i, name, a, b, alpha in projections(model):
         prefix = f"diffusion_model.layers.{i}.proj.{name}"
@@ -81,7 +81,7 @@ def export_lora(model, path, dtype=torch.bfloat16):
         state[prefix + ".lora_B.weight"] = b.to("cpu", dtype, copy=True)
         if alpha != a.size(0):
             state[prefix + ".alpha"] = torch.tensor(alpha, dtype=torch.float32)
-    save_file(state, path)
+    save_file(state, path, metadata=metadata)
 
 
 @torch.no_grad()

@@ -1,0 +1,4 @@
+adapter = "lokr"
+factor = 8
+w1_gain = 0.5
+lr = 3.8e-5

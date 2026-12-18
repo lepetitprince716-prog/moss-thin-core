@@ -52,7 +52,7 @@ pip install -e ".[cache]"
 pip install -e ".[gb10]"
 ```
 
-Run the CPU unit test suite:
+Run the CPU unit test suite (requires Pillow for image fixtures):
 
 ```sh
 ./check
@@ -74,6 +74,47 @@ python3 -m moss_core.cache \
   --resolutions 768,1024 \
   --latent_dtype fp32
 ```
+
+### Unified training and resume
+
+For multi-view training, put short captions in `$VIEWS/core/<stem>.txt` and anchors in `$VIEWS/anchor/<stem>.txt` or `anchor/_shared.txt`. Install the cache extra above. Omit the view flags for single captions.
+
+```sh
+moss-data lint "$IMAGES" --views_src "$VIEWS" --json
+moss-cache --model_dir "$MODEL" --src "$IMAGES" --cache "$CACHE" --views_src "$VIEWS"
+moss-run --preset style_lokr_r4 --dit "$MODEL/transformer" --cache "$CACHE" --out "$OUT" \
+  --views_dir "$CACHE" --view_schedule full70_core20_anchor10 --save_state_every 50 --resume auto
+moss-ckpt inspect "$OUT/moss_lokr_u0400.safetensors" --json
+moss-ckpt diff "$OUT/moss_lokr_u0200.safetensors" "$OUT/moss_lokr_u0400.safetensors"
+moss-ckpt spectrum "$OUT/moss_lokr_u0200.safetensors" "$OUT/moss_lokr_u0400.safetensors" --json
+moss-ckpt swa "$OUT/moss_lokr_u0200.safetensors" "$OUT/moss_lokr_u0400.safetensors" -o style.safetensors
+```
+
+- `moss-cache` checks tokenizer, text encoder and VAE file contents before reusing entries. Use `--force` to rebuild all entries. Training reads only active buckets from `dataset_manifest.json`. Text encoding defaults to resident on SM 8+ with ≥24 GiB, paged otherwise. Paged Qwen runs one caption at a time per layer, saving each token window before loading the next.
+- Use a flat `--config recipe.toml` (keys match long options without `--`) or a preset: `style_lokr_r4`, `lora_r32_fast`, `low_vram_8gb`. Hardware settings override the recipe; explicit flags win. `--hw auto` selects `resident`, `swap24`, `swap16`, `low12` or `low8`. See `run_manifest.json` for resolved values.
+- With `--sigma_mode shift5`, use `--sigma_sampling stratified10` to visit each uniform decile once in random order per ten microbatches, before shifting. The default is `uniform`. Snapshots preserve the position within a cycle.
+- `--attn_backend auto` follows the hardware profile. Pin `flash` or `cudnn` for a comparison that fails if the kernel is unavailable, or use `sdpa` for PyTorch dispatch. Check `backend_provenance` in `run_manifest.json` for the selected backend, weight layout and any fallback.
+- Repeat the command to resume from `state_latest.pt`. Exact resume requires matching model, ordered cache, view and replay fingerprints. Snapshots without fingerprints cannot be verified. After cosine decay begins, changing `--steps` requires `--resume PATH --fork_schedule` and a different `--out`.
+- `--sample_manifest_out order.json` records one row per update, including every microbatch; use `--sample_manifest_in order.json` to replay. Legacy `state.pt` uses `moss-train`.
+- Each checkpoint in `run_manifest.json` records its recipe hash and cumulative `skipped` and `valid_updates` counts. Compare matching projections with `diff` (relative L2 uses the first file as reference). SWA requires matching recipe and trajectory hashes and records parent file hashes. It averages factors, aligning LoKr gauges first, rather than dense updates.
+- `spectrum` computes effective ΔW Frobenius norms from LoRA and LoKr factors without forming dense updates. Family shares use the entire checkpoint’s squared norm. Block and stage shares use indexed layers only, splitting depth into thirds up to the highest block index. Pass multiple files to compare norms and family shares against the first; omit `--json` for a table.
+
+### Estimate training memory offline
+
+`moss-run --plan-vram SM:GIB:OS` prints JSON and exits without probing CUDA or reading weights or caches. Use the target GPU's compute capability without the dot, its memory in GiB and either `windows` or `linux`. You can pass the same preset, TOML file and overrides as for training.
+
+```sh
+moss-run --plan-vram 89:8:windows --hw low8 --base_quant fp8
+moss-run --plan-vram 120:12:windows --hw low12 --base_quant mxfp8
+moss-run --plan-vram 89:24:linux --preset lora_r32_fast
+moss-run --plan-vram 121:128:linux --gb10_fast fast5_lean --base_quant fp8
+```
+
+Without a target, the command uses an example for the selected profile (SM 120 on Windows, 16 GiB for `auto`; SM 121 with 128 GiB on Linux for `resident`). The plan assumes the target has the required kernels. Training checks the actual device and warns before loading weights if the estimate exceeds its budget.
+
+The first example estimates **4.62 GiB allocated, 5.30 GiB local**. `low8` keeps two of 42 blocks on the GPU. Each swap transfers 108 MiB of FP8 or MXFP8 codes instead of 216 MiB of BF16 weights. MXFP8 scales stay on the GPU. Both low-memory profiles use selective O+LSE checkpointing and keep the sample cache on the host. Explicit `--hw low12` and quantized 12 GiB runs keep four blocks; automatic BF16 keeps three for checkpoint compatibility.
+
+Estimates use batch-one 768²/1024² runs. WDDM adds about 0.68 GiB and budgets 14.2 GiB per 16 GiB. Linux uses the allocation estimate, plus host weights on unified memory. Sequence lengths, cache size, kernel fallback and other processes can change the available margin.
 
 ### 2. Train Standard LoRA (`moss_core.train`)
 
@@ -143,7 +184,8 @@ python3 -m moss_core.gb10.build --arch sm_121
 ## Scope & Known Limitations
 
 - The `moss_core.gb10` CUDA/Triton backend targets batch size 1 on frozen BF16 MOSS-Image-Base (42 layers, `dim=3072`, `ffn_dim=8192`, 24 heads) and has been benchmarked on NVIDIA GB10 (`sm_121`). Other GPUs should use the portable `--compile` / `--selective_olse` path.
-- E4M3 FP8 projection quantization during training is intentionally omitted because rounding error significantly diverges gradients over multi-step runs; keeping frozen projections in BF16 and trainable adapters in FP32 preserves exact trajectories at minimal overhead.
+- Frozen projections default to BF16. Experimental `--base_quant fp8` requires CUDA E4M3 scaled matrix multiplication and `--gb10_fast off` or `fast5_lean`. `--base_quant mxfp8` requires Blackwell, Triton, E8M0 scales and `--gb10_fast off`. Rounding changes the training trajectory.
+- On GB10, `fast5_lean` replays the first 18 FFNs with FP8 and none with BF16. Use `--recompute_ffn_blocks 42` to replay all of them and save more memory.
 
 ## License
 

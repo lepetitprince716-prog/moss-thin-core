@@ -4,7 +4,6 @@ import contextlib
 import itertools
 import json
 import math
-import random
 import time
 from pathlib import Path
 
@@ -14,7 +13,10 @@ from safetensors import safe_open
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .cache import EMPTY, samples_from_cache
-from .lora import diagnostics, export_lora, inject_lora
+from .lora import inject_lora
+from .engine import (build_optimizer, update_step as update, export_adapter,
+                     core_order as epoch_order, sample_sigma, flow_loss)
+from .checkpoint import file_sha256, restore, resume_checkpoints, save_state, training_inputs, verify_inputs
 from .model import MOSSConfig, load_transformer
 from .offload import (
     HostMasters,
@@ -23,32 +25,6 @@ from .offload import (
     compile_blocks,
     set_activation_memory_budget,
 )
-
-
-def sample_sigma(gen, mode, uniform_ratio=0.01):
-    u = torch.rand((), generator=gen).item()
-    if mode == "tln":
-        if u < uniform_ratio:
-            return torch.randint(1, 1001, (), generator=gen).item() / 1000
-        while True:
-            z = torch.randn((), generator=gen).item() * 0.95 - 1.09
-            noise = 1 - 1 / (1 + math.exp(-z))
-            if noise <= 0.95:
-                return max(1, math.ceil(noise * 1000 / 0.95)) / 1000
-    shift = {"shift5": 5, "shift3": 3}[mode]
-    sigma = shift * u / (1 + (shift - 1) * u)
-    return max(1, math.ceil(sigma * 1000)) / 1000
-
-
-def epoch_order(samples, seed, dropout, empty_lengths):
-    shuffle, captions = random.Random(seed), random.Random(seed + 1)
-    for index in itertools.count():
-        epoch = [(s, captions.random() < dropout) for s in shuffle.sample(samples, len(samples))]
-        if index == 0:
-            lengths = [s.n_img + (empty_lengths[s.text.parent] if drop else s.n_text)
-                       for s, drop in epoch]
-            epoch.insert(0, epoch.pop(lengths.index(max(lengths))))
-        yield from epoch
 
 
 def load_gold_grid(path):
@@ -60,13 +36,6 @@ def load_gold_grid(path):
     return t, low, high
 
 
-def flow_loss(model, lat, text, sigma, noise):
-    noisy = (1 - sigma) * lat + sigma * noise
-    target = noise - lat
-    pred = model(noisy, 1000.0 * sigma, text)
-    return F.mse_loss(pred.float(), target.float())
-
-
 def gold_flow_loss(model, lat, text, t, noise):
     z = lat.to(torch.bfloat16)
     e = noise.to(torch.bfloat16)
@@ -76,55 +45,25 @@ def gold_flow_loss(model, lat, text, t, noise):
     return F.mse_loss(model(noisy, t, text).float(), target)
 
 
-def build_optimizer(args, params):
-    if args.optimizer == "muon":
-        return torch.optim.Muon(params.values(), lr=args.lr, eps=args.eps,
-                                weight_decay=args.weight_decay, adjust_lr_fn="match_rms_adamw")
-    groups = list(params.values())
-    if args.optimizer == "loraplus":
-        groups = [{"params": [p for name, p in params.items() if key in name], "lr": rate}
-                  for key, rate in (("lora_A", args.lr_a), ("lora_B", args.lr_b))]
-    return torch.optim.AdamW(groups, lr=args.lr, eps=args.eps, weight_decay=args.weight_decay,
-                             fused=args.fused_adamw)
-
-
-def update(optimizer, params, loss, max_norm):
-    """A poisoned microbatch invalidates the whole accumulation window."""
-    try:
-        if not math.isfinite(loss):
-            return None
-        try:
-            norm = torch.nn.utils.clip_grad_norm_(params, max_norm, error_if_nonfinite=True)
-        except RuntimeError as error:
-            if "non-finite" not in str(error):
-                raise
-            return None
-        optimizer.step()
-        return norm.item()
-    finally:
-        optimizer.zero_grad(set_to_none=True)
-
-
-def resume(args, params, optimizer, sigma_gen, noise_gen):
+def resume(args, inputs):
     state = torch.load(args.resume, map_location="cpu", weights_only=True)
+    verify_inputs(state, inputs)
     for key, value in state["args"].items():
         if key not in ("resume", "steps", "out_dir", "save_every", "save_dtype", "gpu_cache"):
             if getattr(args, key) != value:
                 raise ValueError(f"Resume option differs: {key}")
-    with torch.no_grad():
-        for name, p in params.items():
-            p.copy_(state["params"][name])
-    optimizer.load_state_dict(state["optimizer"])
-    sigma_gen.set_state(state["sigma"])
-    noise_gen.set_state(state["noise"])
-    return state["step"], state["skipped"], state["checkpoints"]
+    state["checkpoints"] = resume_checkpoints(state, state["args"]["out_dir"], args.out_dir, args.steps)
+    return state
 
 
 def train(args, config=MOSSConfig()):
     out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
     samples = samples_from_cache(args.cache)
+    inputs = training_inputs(args.model, samples, config, empty_prompt=EMPTY if args.caption_dropout_rate else None)
+    inputs["gold_grid"] = file_sha256(args.gold_grid) if args.gold_grid else None
+    state = resume(args, inputs) if args.resume else None
+    out.mkdir(parents=True, exist_ok=True)
     lengths = [s.n_img + s.n_text for s in samples]
     empty = {}
     if args.caption_dropout_rate:
@@ -182,8 +121,10 @@ def train(args, config=MOSSConfig()):
             params = {name: p for name, p in model.named_parameters() if p.requires_grad}
             optimizer = build_optimizer(args, params)
             start, skipped, checkpoints = 0, 0, []
-            if args.resume:
-                start, skipped, checkpoints = resume(args, params, optimizer, sigma_gen, noise_gen)
+            if state:
+                restore(state, params, optimizer, sigma_gen, noise_gen)
+                start, skipped, checkpoints = state["step"], state["skipped"], state["checkpoints"]
+                del state
             order = itertools.islice(order, start * args.grad_accum, None)
             groups = [{k: v for k, v in g.items() if k != "params"} for g in optimizer.param_groups]
             summary = dict(args=vars(args), samples=len(samples), seq_range=seq_range,
@@ -236,15 +177,13 @@ def train(args, config=MOSSConfig()):
                     print(json.dumps(row, allow_nan=False), file=log, flush=True)
                     if step == args.steps or (args.save_every and step % args.save_every == 0):
                         name = f"step-{step:06d}.safetensors"
-                        dtype = torch.bfloat16 if args.save_dtype == "bf16" else torch.float32
-                        export_lora(model, out / name, dtype)
-                        checkpoints.append(dict(step=step, valid_steps=step - skipped,
-                                                file=name, **diagnostics(model)))
-                        summary.update(step=step, skipped=skipped)
-                        torch.save(dict(step=step, args=vars(args), params=params, skipped=skipped,
-                                        optimizer=optimizer.state_dict(), checkpoints=checkpoints,
-                                        sigma=sigma_gen.get_state(), noise=noise_gen.get_state()),
-                                   out / "state.pt")
+                        diag = export_adapter(model, out / name, args)
+                        checkpoints.append(dict(step=step, skipped=skipped, valid_steps=step - skipped,
+                                                valid_updates=step - skipped, file=name, **diag))
+                        summary.update(step=step, skipped=skipped, valid_updates=step - skipped)
+                        save_state(out / "state.pt", params, optimizer, sigma_gen, noise_gen,
+                                   step=step, legacy_args=vars(args), input_sha256=inputs,
+                                   skipped=skipped, checkpoints=checkpoints)
                         (out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False),
                                                           encoding="utf-8")
             return summary
@@ -328,8 +267,9 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
-    return train(parse_args(argv))
+    train(parse_args(argv))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

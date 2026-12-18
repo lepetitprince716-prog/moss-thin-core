@@ -1,12 +1,10 @@
-"""Batch-one MOSS stacks. The v3 and Foundry arithmetic contracts are deliberately separate."""
+"""Batch-one LoRA and LoKr kernels with a shared transformer forward."""
 from functools import partial
 import torch
 import torch.nn.functional as F
 from . import ops
 from .ffn_tile import tables
-from .qkv_epilogue import QKV
 from .reverse_mlp import FusedFFN, reverse_tables
-from .reverse_norm import ReverseNorm
 from .skinny_split import compact
 from .split_attn import SplitBackward
 
@@ -22,58 +20,40 @@ def attend(q, k, v, native):
 
 
 def lora_pair(layer):
-    if hasattr(layer,"A"):
-        return layer.A, layer.B
     assert len(layer.lora_A)==1 and layer.scale==1 and layer.adapter_dtype=="fp32"
     b = layer.lora_B[0] if len(layer.lora_B)==1 else torch.cat(list(layer.lora_B))
     return layer.lora_A[0], b
 
 
-def make_forward(model, track, kind, variant):
-    split = "split" if variant.startswith("fast") else ""
-    native = variant in ("native", "sdpa")
-    lokr = kind=="lokr"
-    if lokr:
-        from .kron import project, KronUp
-        if variant in ("fast2","fast3"):
-            table=tables()
-        def proj(x, layer):
-            return project(x, layer, variant)
-    else:
-        table, backtable = tables(), reverse_tables()
-        tile = dict(bm=16,bn=128,warps=4,maps=True)
-        def proj(x, layer):
-            return compact(x, layer.weight, *lora_pair(layer), split)
+def make_lora_forward(model):
+    table, backtable = tables(), reverse_tables()
+    tile = dict(bm=16, bn=128, warps=4, maps=True)
+
+    def proj(x, layer):
+        return compact(x, layer.weight, *lora_pair(layer), "split")
 
     def ffn(y, p):
         u, d = p["ffn_up_gate"], p["ffn_down"]
-        if lokr:
-            if variant in ("fast2","fast3"):
-                active=KronUp.apply(y,u.w1_list[0].bfloat16(),u.w2_list[0].bfloat16(),u.base(y),table,variant=="fast3")
-                return proj(active,d)
-            return proj(ops.situ(proj(y,u)),d)
         return FusedFFN.apply(y, u.weight, *lora_pair(u), d.weight, *lora_pair(d),
-                              table, backtable, tile, split)
+                              table, backtable, tile, "split")
 
-    if track != "foundry":
-        raise ValueError(f"Unsupported track: {track} (expected 'foundry')")
-    if variant in ("fast2", "fast3"):
-        return partial(joined_forward, model, proj, ffn, native)
-    from .foundry_norm import affine, rotate
-    def block(layer, x, rope, modulation):
-        sa, ca, ga, sf, cf, gf = modulation.unbind(1)
-        p = layer.proj
-        y = affine(x, layer.norm1.weight, sa, ca)
-        q, k, v = proj(y, p["qkv"]).chunk(3, -1)
-        q = rotate(q, layer.q_norm.weight, rope)
-        k = rotate(k, layer.k_norm.weight, rope)
-        att = proj(attend(q, k, v, native), p["o"])
-        x = ops.residual(x, att, ga)
-        y = affine(x, layer.norm2.weight, sf, cf)
-        return ops.residual(x, ffn(y, p), gf)
-    for layer in model.layers:
-        layer.forward = partial(block, layer)
-    return model
+    return partial(joined_forward, model, proj, ffn, False)
+
+
+def make_lokr_forward(model):
+    from .kron import KronUp, project
+
+    table = tables()
+
+    def proj(x, layer):
+        return project(x, layer, "fast3")
+
+    def ffn(y, p):
+        u = p["ffn_up_gate"]
+        active = KronUp.apply(y, u.w1_list[0].bfloat16(), u.w2_list[0].bfloat16(), u.base(y), table, True)
+        return proj(active, p["ffn_down"])
+
+    return partial(joined_forward, model, proj, ffn, False)
 
 
 def joined_forward(model,proj,ffn,native,z,t,text):
@@ -83,7 +63,8 @@ def joined_forward(model,proj,ffn,native,z,t,text):
     assert z.shape[:2]==(1,128) and text.size(0)==1
     h,w=z.shape[-2:]
     mod,head=model.time_conditioning(t,1)
-    video=model.video_embedder(z.flatten(2).transpose(1,2).contiguous())
+    video = z.flatten(2).transpose(1, 2).to(model.video_embedder.weight.dtype)
+    video = model.video_embedder(video.contiguous())
     text=model.text_embedder.proj(text.to(video.dtype))
     rope=rope3d(model.config,h,w,text.size(1),video.device).to(video.dtype)
     for block in model.text_embedder.blocks:

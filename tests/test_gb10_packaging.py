@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,6 +23,30 @@ from moss_core.train import parse_args as parse_train_args
 
 
 class SelectiveOlseAndGb10Tests(unittest.TestCase):
+    def test_exported_check_is_self_contained(self):
+        script = (ROOT / "check").read_text(encoding="utf-8")
+        self.assertNotIn("./ci/", script)
+        self.assertIn("MOSS_THIN_CORE_PYTHON", script)
+
+    @unittest.skipUnless(os.getenv("MOSS_TEST_TRANSFORMER") and os.getenv("MOSS_TEST_CACHE"),
+                         "requires GB10, MOSS_TEST_TRANSFORMER and MOSS_TEST_CACHE")
+    def test_fast2_accepts_fp32_flow_input(self):
+        from moss_core.train import main
+
+        with tempfile.TemporaryDirectory() as out:
+            exit_code = main([
+                "--model", os.environ["MOSS_TEST_TRANSFORMER"],
+                "--cache", os.environ["MOSS_TEST_CACHE"], "--out_dir", out,
+                "--device", "cuda", "--steps", "1", "--blocks_to_swap", "0",
+                "--rank", "32", "--alpha", "32", "--qkv_mode", "fused",
+                "--stream", "bf16", "--adapter_dtype", "fp32",
+                "--attn_backend", "sdpa", "--gb10_fast2",
+            ])
+            self.assertEqual(exit_code, 0)
+            result = json.loads((Path(out) / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["step"], 1)
+            self.assertEqual(result["skipped"], 0)
+
     def test_checkpoint_blocks_olse_matches_eager_gradients(self):
         cfg = MOSSConfig(dim=64, ffn_dim=128, num_heads=4, num_layers=2, text_dim=32, freq_dim=16, latent_channels=16)
         torch.manual_seed(7)
@@ -106,6 +132,20 @@ class SelectiveOlseAndGb10Tests(unittest.TestCase):
                 gb10.make_lokr_fast3_forward(None)
             with self.assertRaises(RuntimeError):
                 gb10.make_lokr_fast4_forward(None)
+
+    def test_gb10_build_module_cli_emits_no_runpy_warning(self):
+        import subprocess
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT)
+        proc = subprocess.run(
+            [sys.executable, "-W", "error", "-m", "moss_core.gb10.build", "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("build_cuda_libs", repr(gb10.build_cuda_libs))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,28 @@
 // Fused FP32 RMSNorm for Foundry's single-cast path, not the upstream two-cast derivative.
 #include "kernels.cu"
 
+// Nonnegative BF16 values have the same ordering as their unsigned bits.
+// Expand the block maximum to FP32 only once, before the global atomic.
+__device__ inline unsigned peak_bits(Pack4 z, unsigned peak) {
+    #pragma unroll
+    for (int j=0; j<4; ++j)
+        peak=max(peak,__bfloat16_as_ushort(z.v[j]) & 0x7fffu);
+    return peak;
+}
+
+template<int NT>
+__device__ inline void publish_peak(unsigned bits, float* peak) {
+    __shared__ unsigned maxima[NT/32];
+    int tid=threadIdx.x;
+    bits=__reduce_max_sync(0xffffffff,bits);
+    if (tid%32==0) maxima[tid/32]=bits;
+    __syncthreads();
+    if (tid<32) {
+        bits=__reduce_max_sync(0xffffffff,tid<NT/32 ? maxima[tid] : 0u);
+        if (!tid) atomicMax(reinterpret_cast<unsigned*>(peak),bits<<16);
+    }
+}
+
 template<int N, int MODE>
 __device__ inline float finish(float a,float g,float inv,float sum) {
     float v = a*inv;
@@ -13,9 +35,10 @@ __device__ inline float push(float acc,float g,float a,float inv) {
     return (MODE&1) ? acc+(g*a)*inv : __fmaf_rn(g*a,inv,acc);
 }
 
-template<bool BACK,int MODE,bool PACKED=false>
+template<bool BACK,int MODE,bool PACKED=false,bool QUANT=false>
 __global__ void heads(const Pack4* x,const Pack4* weight,const Pack4* rope,
-                       const Pack4* dy,Pack4* out,float* rstd,int stride) {
+                       const Pack4* dy,Pack4* out,float* rstd,int stride,
+                       const Pack4* dv=nullptr,float* peak=nullptr) {
     int lane=threadIdx.x%32, row=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     int pos=row/24;
     Pack4 xx=x[pos*stride+(row%24)*32+lane], w=weight[lane];
@@ -46,14 +69,25 @@ __global__ void heads(const Pack4* x,const Pack4* weight,const Pack4* rope,
             z.v[j]=add(mul(u,cs.v[j]),mul(lane<16?-v:v,sn.v[j]));
         }
     }
-    if constexpr(PACKED) out[pos*2304+(row%24)*32+lane]=z;
-    else out[row*32+lane]=z;
+    int idx=PACKED ? pos*2304+(row%24)*32+lane : row*32+lane;
+    out[idx]=z;
+    if constexpr(QUANT) {
+        unsigned bits=peak_bits(z,0);
+        // Q also scatters dV. K contributes to the same packed amax.
+        if (dv) {
+            Pack4 v=dv[row*32+lane];
+            out[idx+1536]=v;
+            bits=peak_bits(v,bits);
+        }
+        publish_peak<256>(bits,peak);
+    }
 }
 
-template<bool BACK,int NT,int MODE,bool JOIN=false>
+template<bool BACK,int NT,int MODE,bool JOIN=false,bool QUANT=false>
 __global__ void affine3072(const Pack4* x,const Pack4* w,const Pack4* shift,const Pack4* scale,
                            const Pack4* dy,Pack4* out,float* rstd,
-                           const Pack4* branch=nullptr,const Pack4* gate=nullptr,Pack4* extra=nullptr) {
+                           const Pack4* branch=nullptr,const Pack4* gate=nullptr,Pack4* extra=nullptr,
+                           float* peak=nullptr) {
     __shared__ float warps[NT/32];
     constexpr int count=768/NT;
     int row=blockIdx.x,tid=threadIdx.x;
@@ -98,6 +132,7 @@ __global__ void affine3072(const Pack4* x,const Pack4* w,const Pack4* shift,cons
     }
     __syncthreads();
     if constexpr(BACK) stat=warps[0]; else inv=warps[0];
+    unsigned bits=0;
     #pragma unroll
     for(int k=0;k<count;k++) {
         int i=k*NT+tid;
@@ -117,9 +152,13 @@ __global__ void affine3072(const Pack4* x,const Pack4* w,const Pack4* shift,cons
                 dz.v[j]=mul(z.v[j],g.v[j]);
             }
             extra[row*768+i]=dz;
+            if constexpr(QUANT) bits=peak_bits(dz,bits);
+        } else if constexpr(QUANT) {
+            bits=peak_bits(z,bits);
         }
         out[row*768+i]=z;
     }
+    if constexpr(QUANT) publish_peak<NT>(bits,peak);
 }
 
 extern "C" void foundry_qk(cudaStream_t st,const Pack4* x,const Pack4* weight,const Pack4* rope,
@@ -151,4 +190,20 @@ extern "C" void joined(cudaStream_t st,const Pack4* x,const Pack4* w,const Pack4
     const Pack4* dy,Pack4* out,float* inv,const Pack4* branch,const Pack4* gate,Pack4* extra,int m) {
     if(dy) affine3072<true,128,2,true><<<m,128,0,st>>>(x,w,sh,sc,dy,out,inv,branch,gate,extra);
     else affine3072<false,128,2,true><<<m,128,0,st>>>(x,w,sh,sc,dy,out,inv,branch,gate,extra);
+}
+
+extern "C" void packed_grad_fp8(cudaStream_t st,const Pack4* x,const Pack4* w,const Pack4* rope,
+    const Pack4* dy,Pack4* out,float* inv,const Pack4* dv,float* peak,int m) {
+    heads<true,2,true,true><<<3*m,256,0,st>>>(x,w,rope,dy,out,inv,2304,dv,peak);
+}
+
+extern "C" void joined_fp8(cudaStream_t st,const Pack4* x,const Pack4* w,const Pack4* sh,const Pack4* sc,
+    const Pack4* dy,Pack4* out,float* inv,const Pack4* branch,const Pack4* gate,Pack4* extra,
+    float* peak,int m) {
+    if (dy) affine3072<true,128,2,true,true><<<m,128,0,st>>>(
+        x,w,sh,sc,dy,out,inv,branch,gate,extra,peak);
+    else if (branch) affine3072<false,128,2,true,true><<<m,128,0,st>>>(
+        x,w,sh,sc,dy,out,inv,branch,gate,extra,peak);
+    else affine3072<false,128,2,false,true><<<m,128,0,st>>>(
+        x,w,sh,sc,dy,out,inv,nullptr,nullptr,nullptr,peak);
 }

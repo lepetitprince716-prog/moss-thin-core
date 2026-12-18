@@ -2,12 +2,16 @@
 with stratified per-stem phase offsets to prevent synchronized late-training view droughts."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
-import torch
-from safetensors import safe_open
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 VALID_SCHEDULES = ("none", "full70_core20_anchor10", "full80_core20")
 VALID_PHASE_MODES = ("synchronized", "balanced")
+ACTIVE_VIEWS = "active_views.json"
 
 
 def stem_from_text_path(path: Path) -> str:
@@ -69,40 +73,47 @@ def select_view(hit_idx: int, schedule: str, phase_offset: int = 0) -> str:
     raise ValueError(f"Unknown view_schedule: {schedule}")
 
 
+def view_files(views_dir: Path, stems: set[str], schedule: str):
+    """Yield active view bindings in deterministic order, including shared captions."""
+    if schedule == "none":
+        return
+    if schedule not in VALID_SCHEDULES:
+        raise ValueError(f"Unknown view_schedule: {schedule}")
+    manifest = views_dir / ACTIVE_VIEWS
+    active = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else None
+    for view in (("core", "anchor") if "anchor" in schedule else ("core",)):
+        if active is not None and view not in active:
+            raise FileNotFoundError(f"Missing {view} view in {manifest}")
+        folder = views_dir / view
+        shared = folder / "_shared.moss_te.safetensors"
+        for stem in sorted(stems):
+            path = folder / f"{stem}.moss_te.safetensors"
+            if not path.exists():
+                if not shared.exists():
+                    raise FileNotFoundError(f"Missing {view} view tensor for stem={stem}: {path}")
+                path = shared
+            yield (stem, view), path
+
+
 def load_extra_views(
     views_dir: Path,
     stems: set[str],
     schedule: str,
 ) -> tuple[dict[tuple[str, str], torch.Tensor], int, int]:
     """Load CPU BF16 embeddings for core/anchor views and return (cache, min_len, max_len)."""
-    if schedule == "none":
-        return {}, 10**9, 0
-    if schedule not in VALID_SCHEDULES:
-        raise ValueError(f"Unknown view_schedule: {schedule}")
+    from safetensors import safe_open
 
-    need_views = ("core", "anchor") if "anchor" in schedule else ("core",)
     cache: dict[tuple[str, str], torch.Tensor] = {}
     min_len, max_len = 10**9, 0
-
-    for vk in need_views:
-        vdir = views_dir / vk
-        shared_p = vdir / "_shared.moss_te.safetensors"
-        shared_t = None
-        if shared_p.exists():
-            with safe_open(shared_p, framework="pt", device="cpu") as f:
-                shared_t = f.get_tensor("embeds")
-        for stem in sorted(stems):
-            p = vdir / f"{stem}.moss_te.safetensors"
-            if p.exists():
-                with safe_open(p, framework="pt", device="cpu") as f:
-                    t = f.get_tensor("embeds")
-            elif shared_t is not None:
-                t = shared_t
-            else:
-                raise FileNotFoundError(f"Missing {vk} view tensor for stem={stem}: {p}")
+    loaded = {}
+    for (stem, vk), path in view_files(views_dir, stems, schedule):
+        if path not in loaded:
+            with safe_open(path, framework="pt", device="cpu") as f:
+                t = f.get_tensor("embeds")
             if t.ndim != 2 or t.shape[1] != 4096:
                 raise ValueError(f"Unexpected embed shape for {stem}/{vk}: {tuple(t.shape)}")
-            cache[(stem, vk)] = t
+            loaded[path] = t
             min_len = min(min_len, int(t.shape[0]))
             max_len = max(max_len, int(t.shape[0]))
+        cache[(stem, vk)] = loaded[path]
     return cache, min_len, max_len

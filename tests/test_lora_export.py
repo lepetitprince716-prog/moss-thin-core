@@ -126,7 +126,7 @@ class LoRAExport(unittest.TestCase):
         self.assertLessEqual(top_sv_fraction(a, b), 1.0 + 1e-12)
         self.assertIsNone(top_sv_fraction(a, torch.zeros_like(b)))
 
-    def test_fp32_adapter_branch_matches_spark_cast_order(self):
+    def test_fp32_adapter_casts_to_bf16_before_residual_add(self):
         model = tiny(2).bfloat16()
         inject_lora(model, 4, 4.0, qkv_mode="fused", adapter_dtype="fp32")
         layer = model.layers[0].proj["qkv"]

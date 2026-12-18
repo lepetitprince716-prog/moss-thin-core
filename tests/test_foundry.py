@@ -141,6 +141,14 @@ class FoundryCpuTests(unittest.TestCase):
             per_stem[stem_from_text_path(x.text)] += 1
         self.assertTrue(all(v == 10 for v in per_stem.values()))
 
+    def test_single_resolution_stem_does_not_disable_weighting(self):
+        samples = [types.SimpleNamespace(text=Path(stem + ".moss_te.safetensors"), n_img=n, n_text=1)
+                   for stem, n in (("paired", 100), ("single", 150), ("paired", 200))]
+        for probability, wanted in ((0.0, 100), (1.0, 200)):
+            stream = epoch_order(samples, seed=42, high_res_prob=probability)
+            for _ in range(10):
+                self.assertCountEqual([next(stream).n_img, next(stream).n_img], [150, wanted])
+
     def test_gauge_aligned_factor_ema_and_offline_swa(self):
         torch.manual_seed(7)
         model = _DummyModel(n_layers=2)

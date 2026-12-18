@@ -1,0 +1,6 @@
+hw = "low8"
+blocks_to_swap = 40
+compile = true
+selective_olse = true
+gpu_cache = false
+activation_budget = 1.0

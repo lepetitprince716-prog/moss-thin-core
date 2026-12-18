@@ -3,6 +3,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -10,7 +11,7 @@ from safetensors.torch import load_file, save_file
 from moss_core.cache import EMPTY, LATENT, TE, pack_latents, samples_from_cache, target_size
 from moss_core.lora import inject_lora
 from moss_core.model import MOSSConfig, MOSSImageTransformer
-from moss_core.train import (build_optimizer, flow_loss, gold_flow_loss, load_gold_grid,
+from moss_core.train import (build_optimizer, flow_loss, gold_flow_loss, load_gold_grid, main,
                              parse_args, sample_sigma, train, update)
 
 
@@ -113,6 +114,22 @@ class TrainSmoke(unittest.TestCase):
         for key in ("params", "optimizer", "sigma", "noise"):
             torch.testing.assert_close(full[key], split[key], rtol=0, atol=0)
 
+    def test_cross_directory_resume_advertises_only_local_checkpoints(self):
+        train(self.args("source", 1), self.c)
+        resume = ("--resume", str(self.root / "source/state.pt"))
+        out = self.root / "continued"
+        summary = train(self.args(out.name, 2, *resume), self.c)
+        start = json.loads((out / "progress.jsonl").read_text().splitlines()[0])
+        self.assertEqual(start["checkpoints"], [])
+        for record in (summary, json.loads((out / "summary.json").read_text()),
+                       torch.load(out / "state.pt", weights_only=True)):
+            self.assertEqual([row["file"] for row in record["checkpoints"]], ["step-000002.safetensors"])
+        self.assertTrue((out / "step-000002.safetensors").is_file())
+        with self.assertRaisesRegex(ValueError, "new step"):
+            train(self.args("empty", 1, *resume), self.c)
+        with self.assertRaisesRegex(ValueError, "existing run"):
+            train(self.args(out.name, 3, *resume), self.c)
+
     def test_loraplus_tln_and_rejected_accumulation(self):
         bad = self.dirs[1] / ("a_b_48x64" + LATENT)
         save_file({"latent": torch.full((4, 4, 3), float("nan"))}, bad)
@@ -130,6 +147,35 @@ class TrainSmoke(unittest.TestCase):
         self.assertEqual([(len(g["params"]), g["lr"], g["weight_decay"]) for g in opt["param_groups"]],
                          [(12, 0.0005, 0.0), (18, 0.001, 0.0)])
         self.assertTrue(all(s["step"].item() == 1 for s in opt["state"].values()))
+
+    def test_resume_rejects_changed_or_unverified_inputs_before_model_load(self):
+        grid = self.root / "grid.json"
+        grid.write_text(json.dumps(dict(t=[500.0], low=0, high_exclusive=1)))
+        flags = ("--gold_grid", str(grid), "--caption_dropout_rate", "0.5")
+        train(self.args("checked", 1, *flags), self.c)
+        out = self.root / "checked"
+        snapshot = out / "state.pt"
+        args = self.args("checked", 2, *flags, "--resume", str(snapshot))
+        progress = (out / "progress.jsonl").read_bytes()
+        samples = samples_from_cache(args.cache)
+        with patch("moss_core.train.load_transformer", side_effect=AssertionError("loaded training model")):
+            for field, path in (("dataset", samples[0].text), ("dataset", samples[0].latent),
+                                ("dataset", self.dirs[0] / EMPTY), ("model", self.path), ("gold_grid", grid)):
+                with self.subTest(path=path):
+                    data = path.read_bytes()
+                    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+                    with self.assertRaisesRegex(ValueError, "input differs: " + field):
+                        train(args, self.c)
+                    path.write_bytes(data)
+            with (patch("moss_core.train.samples_from_cache", return_value=samples[::-1]),
+                  self.assertRaisesRegex(ValueError, "input differs: dataset")):
+                train(args, self.c)
+            state = torch.load(snapshot, weights_only=True)
+            del state["input_sha256"]
+            torch.save(state, snapshot)
+            with self.assertRaisesRegex(ValueError, "missing input identities"):
+                train(args, self.c)
+        self.assertEqual((out / "progress.jsonl").read_bytes(), progress)
 
     def test_nonfinite_norm_skips_without_touching_masters(self):
         inject_lora(self.model, 3, 1.5)
@@ -172,6 +218,13 @@ class TrainSmoke(unittest.TestCase):
         split = torch.load(state, weights_only=True)
         for key in ("params", "optimizer", "sigma", "noise"):
             torch.testing.assert_close(full[key], split[key], rtol=0, atol=0)
+
+    def test_cli_success_is_zero(self):
+        with patch("moss_core.train.train", return_value={"step": 1}) as run:
+            result = main(["--model", "model", "--cache", "data", "--out_dir", "out", "--steps", "1"])
+        run.assert_called_once()
+        self.assertIs(type(result), int)
+        self.assertEqual(result, 0)
 
     def test_cli_validation_guards(self):
         with self.assertRaises(SystemExit):
